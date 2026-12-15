@@ -293,6 +293,63 @@ def test_jaccard_loss_alpha_changes_output():
     assert not torch.allclose(loss_alpha_0, loss_alpha_1)
 
 # ----------------------------
+# Boundary loss tests
+# ----------------------------
+def _boundary_test_data(num_classes):
+    """Blocky labels with logits that disagree with them near the edges."""
+    torch.manual_seed(0)
+    channels = max(num_classes, 2)
+    coarse = torch.randn(4, channels, 4, 4)
+    scores = torch.nn.functional.interpolate(coarse, size=(32, 32), mode="bilinear", align_corners=False)
+    labels = scores.argmax(dim=1)
+    logits = 4 * torch.roll(scores, shifts=(3, 2), dims=(2, 3)) + 0.3 * torch.randn(4, channels, 32, 32)
+    if num_classes == 1:
+        labels = (labels > 0).long()
+        logits = logits[:, 1:2] - logits[:, 0:1]
+    return logits.requires_grad_(), labels
+
+
+@pytest.mark.parametrize("num_classes", [1, 4])
+def test_jaccard_loss_boundary_loss_is_off_by_default(num_classes):
+    """
+    boundary_weight alone must not change the loss: the boundary
+    component only runs when use_boundary_loss=True.
+    """
+    logits, labels = _boundary_test_data(num_classes)
+
+    plain = JaccardLoss(num_classes=num_classes)(logits, labels)
+    with pytest.warns(UserWarning, match="use_boundary_loss"):
+        weight_only = JaccardLoss(num_classes=num_classes, boundary_weight=0.3)
+    flag_only = JaccardLoss(num_classes=num_classes, use_boundary_loss=True)
+
+    assert not hasattr(weight_only, "boundary_loss")
+    assert torch.equal(weight_only(logits, labels), plain)
+    assert torch.equal(flag_only(logits, labels), plain)
+
+
+@pytest.mark.parametrize("num_classes", [1, 4])
+def test_jaccard_loss_boundary_loss_opt_in(num_classes):
+    """
+    With use_boundary_loss=True and a positive boundary_weight the boundary
+    component changes the loss and gradients still flow.
+    """
+    logits, labels = _boundary_test_data(num_classes)
+
+    plain = JaccardLoss(num_classes=num_classes)(logits, labels)
+    loss_fn = JaccardLoss(num_classes=num_classes, boundary_weight=0.3, use_boundary_loss=True)
+
+    boundary = loss_fn.boundary_loss(logits, labels)
+    assert boundary is not None and torch.isfinite(boundary) and boundary > 0
+
+    loss = loss_fn(logits, labels)
+    assert torch.isfinite(loss)
+    assert not torch.allclose(loss, plain)
+
+    loss.backward()
+    assert logits.grad is not None
+    assert torch.isfinite(logits.grad).all()
+
+# ----------------------------
 # Label shape compatibility tests
 # ----------------------------
 def test_jaccard_loss_binary_label_shape():
