@@ -216,16 +216,95 @@ class DiceJaccardLoss(nn.Module):
         jaccard = self.jaccard_loss(logits, labels)
         return 0.3 * dice_loss + 0.7 * jaccard
 
+def _abl_truncate(dist2):
+    """floor(sqrt(dist2)) - 1, clamped at 0: the integer distances of the official implementation."""
+    dist = dist2.sqrt().floor()
+    dist = dist - (dist * dist > dist2).to(dist.dtype) + ((dist + 1) * (dist + 1) <= dist2).to(dist.dtype)
+    return (dist - 1).clamp(min=0)
+
+
+@torch.no_grad()
+def _abl_sparse_dist_maps(boundary, query, max_elements=2**26, window=32):
+    """
+    Distance to the nearest True pixel of `boundary`, computed only where `query` is True.
+    Exact there, 0 elsewhere.
+
+    The loss reads the distance map only at the predicted boundary pixels and their
+    neighbours, a few percent of one image, so a full distance transform is not needed.
+
+    boundary, query: [B,H,W] bool. Returns [B,H,W] float32 on the same device.
+    max_elements bounds the size of the largest temporary tensor.
+    window: with many queries on a wide image, columns searched before the whole row.
+    """
+    n, h, w = boundary.shape
+    if w > h:  # the row search below costs the width per query, so keep the width short
+        return _abl_sparse_dist_maps(boundary.transpose(1, 2), query.transpose(1, 2), max_elements, window).transpose(1, 2)
+    dev = boundary.device
+
+    far = 2**14  # larger than any image side; 2 * far**2 still fits in int32
+    # pass 1, whole map: distance to the nearest boundary pixel in the same column
+    rows = torch.arange(h, dtype=torch.int32, device=dev).view(1, h, 1)
+    above = torch.where(boundary, rows, torch.full_like(rows, -far)).cummax(dim=1)[0]
+    below = torch.where(boundary, rows, torch.full_like(rows, 2 * far)).flip(1).cummin(dim=1)[0].flip(1)
+    col_dist = torch.min(rows - above, below - rows).clamp(max=far)
+    col_dist2 = col_dist * col_dist  # [B,H,W]
+
+    # pass 2, queried pixels only: min_j (y - j)^2 + col_dist(x, j)^2 over the whole row
+    out = torch.zeros((n, h, w), dtype=torch.float32, device=dev)
+    qn, qx, qy = torch.nonzero(query).unbind(1)
+    if qn.numel() == 0:
+        return out
+    cols = torch.arange(w, dtype=torch.int32, device=dev)
+
+    def whole_row(i, j, k):
+        chunk = max(1, max_elements // w)
+        found = []
+        for i, j, k in zip(i.split(chunk), j.split(chunk), k.split(chunk)):
+            offset = k.to(torch.int32).view(-1, 1) - cols
+            found.append((col_dist2[i, j] + offset * offset).min(dim=1)[0])
+        return torch.cat(found)
+
+    r = window
+    if qn.numel() * w <= max_elements or w <= 2 * r + 1:
+        dist2 = whole_row(qn, qx, qy)
+    else:
+        # first only the columns within r. Columns further away add more than (r + 1)^2,
+        # so a result of at most (r + 1)^2 is already exact; the rest search the whole row.
+        offs = torch.arange(-r, r + 1, device=dev)
+        offs2 = (offs * offs).to(torch.int32)
+        chunk = max(1, max_elements // (2 * r + 1))
+        dist2 = []
+        for i, j, k in zip(qn.split(chunk), qx.split(chunk), qy.split(chunk)):
+            jj = k.view(-1, 1) + offs
+            cand = col_dist2[i.view(-1, 1), j.view(-1, 1), jj.clamp(0, w - 1)] + offs2
+            dist2.append(cand.masked_fill((jj < 0) | (jj >= w), far * far).min(dim=1)[0])
+        dist2 = torch.cat(dist2)
+        todo = torch.nonzero(dist2 > (r + 1) ** 2).squeeze(1)
+        if todo.numel() > 0:
+            dist2[todo] = whole_row(qn[todo], qx[todo], qy[todo])
+    dist2 = dist2.to(torch.float32)
+    has_boundary = boundary.flatten(1).any(dim=1)  # images without a GT boundary keep distance 0
+    # nonzero lists the queries in the order masked_scatter_ fills them
+    out.masked_scatter_(query, _abl_truncate(dist2) * has_boundary[qn])
+    return out
+
+
 class ActiveBoundaryLoss(nn.Module):
     """
-    Multi-class compatible Active Boundary Loss. It helps sharpen boundaries by computing the KL divergence between them.
-    This is especially hepful for thin structures.
+    Active Boundary Loss, "Active Boundary Loss for Semantic Segmentation"
+    https://arxiv.org/abs/2102.02696. It pulls predicted boundaries toward the
+    ground-truth boundaries, which helps thin structures.
 
-    This is a vectorized implementation of the Active Boundary Loss described in:
-    "Active Boundary Loss for Semantic Segmentation" https://arxiv.org/abs/2102.02696
+    Numerically equal to the official implementation (github.com/wangchi95/active-boundary-loss,
+    label_smoothing=0), except that images without any GT boundary contribute 0 instead of
+    meaningless distances. All of it runs on the logits' device.
 
-    - logits: [B, C, H, W]
-    - target: [B, H, W] with values in {0..num_classes-1} or ignore_index
+    - logits: [B, C, H, W]. C == 1 is treated as binary: sigmoid(l) == softmax([0, l])[1].
+    - target: [B, H, W] or [B, 1, H, W] with values in {0..num_classes-1} or ignore_index
+    - returns a scalar, or None when there is nothing to compute (check for it outside)
+
+    scale > 1 computes the loss at 1/scale of the label resolution. That is an
+    approximation: boundaries and distances are measured on the coarser grid.
     """
     def __init__(
         self,
@@ -234,6 +313,7 @@ class ActiveBoundaryLoss(nn.Module):
         max_N_ratio: float = 1/100,
         max_clip_dist: float = 20.0,
         detach_kl: bool = True,
+        scale: int = 1,
     ):
         super().__init__()
 
@@ -242,11 +322,15 @@ class ActiveBoundaryLoss(nn.Module):
         self.max_N_ratio = max_N_ratio
         self.max_clip_dist = max_clip_dist
         self.detach_kl = detach_kl
+        self.scale = scale
 
         # CE over 8 directions
         self.criterion = nn.CrossEntropyLoss(reduction="none")
 
-        # 9 offsets (8 dirs + center)
+        # (dy, dx) of the 8 neighbours followed by the center
+        # | 4| 0| 5|
+        # | 2| 8| 3|
+        # | 6| 1| 7|
         self.offsets: torch.Tensor
         self.register_buffer(
             "offsets",
@@ -259,178 +343,146 @@ class ActiveBoundaryLoss(nn.Module):
                 [ 1, 1],
                 [-1,-1],
                 [ 1,-1],
-                [ 0, 0],  # center (ignored)
+                [ 0, 0],  # center
             ], dtype=torch.long)
         )
+        # every threshold the adaptive loop of the official code can reach: 1e-5, then 1.2x per step
+        eps, steps = 1e-5, []
+        for _ in range(640):
+            steps.append(eps)
+            eps *= 1.2
+        self.register_buffer("eps_steps", torch.tensor(steps, dtype=torch.float64).to(torch.float32), persistent=False)
+        self._on_device = {}
 
+    def _cached(self, name, device):
+        # the loss module is not always moved to the logits' device
+        key = (name, device)
+        if key not in self._on_device:
+            self._on_device[key] = getattr(self, name).to(device)
+        return self._on_device[key]
 
     # ------------------------------------------------------------
     # GT → boundary mask
     # ------------------------------------------------------------
     def gt2boundary(self, target):
-        B, H, W = target.shape
-
-        # vertical changes
-        vert = torch.zeros_like(target, dtype=torch.bool)
-        vert[:, 1:] = target[:, 1:] != target[:, :-1]
-
-        # horizontal changes
-        horiz = torch.zeros_like(target, dtype=torch.bool)
-        horiz[:, :, 1:] = target[:, :, 1:] != target[:, :, :-1]
-
-        boundary = vert | horiz
-        boundary |= (target == self.ignore_index)
-
-        return boundary.unsqueeze(1)     # [B,1,H,W]
-
+        boundary = target == self.ignore_index  # the ignore area counts as boundary
+        boundary[:, :-1, :] |= target[:, 1:, :] != target[:, :-1, :]
+        boundary[:, :, :-1] |= target[:, :, 1:] != target[:, :, :-1]
+        return boundary  # [B,H,W] bool
 
     # ------------------------------------------------------------
     # Predicted KL-based boundary
     # ------------------------------------------------------------
-    def logits2boundary(self, prob):
-        B, C, H, W = prob.shape
+    @torch.no_grad()
+    def logits2boundary(self, logits):
+        _, _, H, W = logits.shape
+        prob = F.softmax(logits, dim=1)
+        logp = F.log_softmax(logits, dim=1)
+        # KL between vertically / horizontally adjacent pixels, [B,H,W]
+        kl_ud = (prob[:, :, :-1, :] * (logp[:, :, :-1, :] - logp[:, :, 1:, :])).sum(1)
+        kl_lr = (prob[:, :, :, :-1] * (logp[:, :, :, :-1] - logp[:, :, :, 1:])).sum(1)
+        kl_map = F.pad(kl_lr, [0, 1, 0, 0]) + F.pad(kl_ud, [0, 0, 0, 1])
 
-        # compute pairwise KL spikes
-        kl_ud = kl_div(prob[:, :, 1:, :], prob[:, :, :-1, :]).sum(1, keepdim=True)
-        kl_lr = kl_div(prob[:, :, :, 1:], prob[:, :, :, :-1]).sum(1, keepdim=True)
-
-        kl_map = F.pad(kl_ud, (0,0,0,1)) + F.pad(kl_lr, (0,1,0,0))
-
-        # adaptive threshold
+        # adaptive threshold: it grows by 1.2x until at most max_N pixels are above it.
+        # More than max_N pixels are above a threshold exactly when the
+        # (floor(max_N) + 1)-th largest value is, so one top-k replaces the loop.
         eps = 1e-5
-        max_N = H * W * self.max_N_ratio
-
-        with torch.no_grad():
-            while True:
-                mask = kl_map > eps
-                if mask.sum() > max_N:
-                    eps *= 1.2
-                else:
-                    break
+        k = int(H * W * self.max_N_ratio) + 1
+        if kl_map.numel() >= k:
+            kth = torch.topk(kl_map.flatten(), k, sorted=False)[0].min().to(torch.float32)
+            eps_steps = self._cached("eps_steps", logits.device)
+            eps = eps_steps[(kth > eps_steps).sum()].to(kl_map.dtype)
+        mask = (kl_map > eps).float()
 
         # dilate to stabilize edges
-        mask = mask.float()
-        mask = F.max_pool2d(mask, 3, 1, 1) > 0
-
-
-        return mask.squeeze(1)      # [B,H,W] bool
-
+        return F.max_pool2d(mask.unsqueeze(1), 3, 1, 1).squeeze(1) > 0  # [B,H,W] bool
 
     # ------------------------------------------------------------
-    # Fast signed distance via repeated 3×3 erosions (DT approx)
+    # Distance to the GT boundary
     # ------------------------------------------------------------
-    def get_dist_maps(self, boundary_mask):
+    def get_dist_maps(self, boundary_mask, query=None):
         """
-        boundary_mask: [B,1,H,W] or [B,H,W]
-        Returns [B,H,W] signed distances (negative inside).
+        boundary_mask: [B,1,H,W] or [B,H,W] bool
+        query: [B,H,W] bool, the pixels where the distance is needed (default: all, slow on large images)
+        Returns [B,H,W] distances: floor(distance) - 1, clamped at 0.
         """
-
         if boundary_mask.dim() == 4:
-            boundary_mask = boundary_mask[:,0]
-
-        B, H, W = boundary_mask.shape
-        device = boundary_mask.device
-
-        # distance accumulates iterations
-        dist = torch.zeros((B, H, W), device=device)
-
-        # working mask: 1=inside, 0=boundary/holes
-        active = (~boundary_mask).float()
-
-        # iterate approx EDT (fixed 20 steps max)
-        for i in range(1, 21):
-            new_active = F.max_pool2d(active.unsqueeze(1), 3, 1, 1).squeeze(1)
-            delta = (active > 0) & (new_active < active)
-            if not delta.any():
-                break
-            active[delta] = 0
-            dist[delta] = float(i)
-
-        return dist
-
+            boundary_mask = boundary_mask[:, 0]
+        if query is None:
+            query = torch.ones_like(boundary_mask)
+        return _abl_sparse_dist_maps(boundary_mask, query)
 
     # ------------------------------------------------------------
     # FULL LOSS FORWARD
     # ------------------------------------------------------------
     def forward(self, logits, target):
-        B, C, H, W = logits.shape
-        device = logits.device
+        if target.dim() == 4:
+            target = target[:, 0]
+        logits = logits.float()
+        if logits.shape[1] == 1:
+            # binary logits: sigmoid(l) == softmax([0, l])[1]
+            logits = torch.cat([torch.zeros_like(logits), logits], dim=1)
+
+        if self.scale > 1:
+            # one label per scale x scale cell, taken near its center
+            target = target[:, self.scale // 2::self.scale, self.scale // 2::self.scale]
+        H, W = target.shape[1:]
 
         # resize if needed
-        if logits.shape[2:] != target.shape[1:]:
-            logits = F.interpolate(logits, target.shape[1:], mode="bilinear", align_corners=True)
+        ph, pw = logits.shape[2:]
+        if (ph, pw) != (H, W):
+            if self.scale > 1 and ph == H * (ph // H) and pw == W * (pw // W) and ph // H == pw // W:
+                logits = F.avg_pool2d(logits, ph // H)  # average the logits of each cell
+            else:
+                logits = F.interpolate(logits, (H, W), mode="bilinear", align_corners=True)
 
-        prob = logits.softmax(dim=1)
+        pred_bnd = self.logits2boundary(logits)
 
-        gt_bnd  = self.gt2boundary(target)
-        pred_bnd = self.logits2boundary(prob)
+        # gather boundary coords
+        b_idx, y_idx, x_idx = torch.nonzero(pred_bnd).unbind(1)  # K
+        if b_idx.numel() == 0:
+            return None  # nothing predicted
 
-        # nothing predicted
-        if pred_bnd.sum() == 0:
-            return None
-
-        # signed distance
-        dist = self.get_dist_maps(gt_bnd)   # [B,H,W]
-
-        # gather boundary coords (fix batch=1 issue)
-        coords = torch.nonzero(pred_bnd, as_tuple=False)
-
-        if coords.numel() == 0:
-            return None
-
-        # coords shape can be [K,2] or [K,3]
-        if coords.shape[1] == 2:
-            b_idx = torch.zeros(coords.size(0), dtype=torch.long, device=device)
-            y_idx = coords[:,0]
-            x_idx = coords[:,1]
-        elif coords.shape[1] == 3:
-            b_idx, y_idx, x_idx = coords.T
-        else:
-            raise RuntimeError(f"Unexpected coords shape {coords.shape}")
-
-        K = coords.size(0)
+        # distances are only read at the predicted boundary pixels and their neighbours
+        gt_bnd = self.gt2boundary(target)
+        query = F.max_pool2d(pred_bnd.float().unsqueeze(1), 3, 1, 1).squeeze(1) > 0
+        dist = _abl_sparse_dist_maps(gt_bnd, query)  # [B,H,W]
 
         # offsets to neighbors
-        off = self.offsets.to(device)    # [9,2]
+        off = self._cached("offsets", logits.device)  # [9,2]
+        b_nb = b_idx[:, None]            # [K,1]
+        oy = y_idx[:, None] + off[:, 0]  # [K,9]
+        ox = x_idx[:, None] + off[:, 1]
 
-        oy = (y_idx[:,None] + off[:,0]).clamp(0, H-1)
-        ox = (x_idx[:,None] + off[:,1]).clamp(0, W-1)
+        # GT direction: the neighbour closest to the GT boundary.
+        # Neighbours outside of the image can never be the target direction.
+        dist_pad = F.pad(dist, (1, 1, 1, 1), mode="constant", value=1e5)
+        dir_gt = torch.argmin(dist_pad[b_nb, oy + 1, ox + 1], dim=1)
 
-        # distances for GT direction
-        dist_vals = dist[b_idx[:,None], oy, ox]    # [K,9]
-        dir_gt = torch.argmin(dist_vals, dim=1)
-        valid = (dir_gt != 8)
-
-        if not valid.any():
-            return None
-
+        # drop the pixels that are already the closest (center)
+        valid = dir_gt != 8
         dir_gt = dir_gt[valid]
-        oy8 = oy[valid, :8]
-        ox8 = ox[valid, :8]
-        b_valid = b_idx[valid]
-        y_valid = y_idx[valid]
-        x_valid = x_idx[valid]
+        if dir_gt.numel() == 0:
+            return None
+        b_valid, y_valid, x_valid = b_idx[valid], y_idx[valid], x_idx[valid]
+        oy8 = oy[valid, :8].clamp(0, H - 1)  # replicate the logits at the image border
+        ox8 = ox[valid, :8].clamp(0, W - 1)
 
-        # KL(center || neighbors)
-        prob_hw = prob.permute(0,2,3,1)  # [B,H,W,C]
-
-        center = prob_hw[b_valid, y_valid, x_valid]       # [K,C]
-        neigh  = prob_hw[b_valid[:,None], oy8, ox8]       # [K,8,C]
-
+        # KL(neighbour || center) for the 8 neighbours
+        logits_hw = logits.permute(0, 2, 3, 1)  # [B,H,W,C]
+        center = logits_hw[b_valid, y_valid, x_valid]        # [K,C]
+        neigh = logits_hw[b_valid[:, None], oy8, ox8]        # [K,8,C]
         if self.detach_kl:
             neigh = neigh.detach()
-
-        kl_vals = kl_div(center.unsqueeze(1).expand_as(neigh)+1e-8, neigh).sum(dim=2)  # [K,8]
+        neigh = neigh.transpose(1, 2)                        # [K,C,8]
+        kl_vals = (F.softmax(neigh, dim=1) * (F.log_softmax(neigh, dim=1) - F.log_softmax(center, dim=1).unsqueeze(2))).sum(1)  # [K,8]
 
         # distance weights
-        w = -dist[b_valid, y_valid, x_valid]
-        w = torch.clamp(w / self.max_clip_dist, 0, 1)
+        w = torch.clamp(dist[b_valid, y_valid, x_valid], max=self.max_clip_dist) / self.max_clip_dist
 
         # CE over 8 directions
         loss = self.criterion(kl_vals, dir_gt)
-        loss = (loss * w).mean()
-
-        return loss
+        return (loss * w).mean()
 
 class FocalTverskyLoss(nn.Module):
     """

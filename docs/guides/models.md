@@ -299,7 +299,7 @@ Loss = alpha * CrossEntropy + (1 - alpha) * JaccardLoss
 Higher alpha puts more weight on CrossEntropy, which has better gradients but doesn't directly optimize IoU.
 
 **Boundary loss component:**
-Setting `boundary_weight > 0` adds Active Boundary Loss (explained below), which helps sharpen object edges.
+Setting `boundary_weight > 0` adds Active Boundary Loss (explained below), which helps sharpen object edges. With the default `boundary_weight=0.0` the boundary loss is not computed at all.
 
 **When to use it:**
 - Your evaluation metric is IoU/mIoU
@@ -450,7 +450,7 @@ boundary_loss = ActiveBoundaryLoss(
 - Your predictions have fuzzy or jagged edges
 - Best used in combination with another loss (like JaccardLoss with `boundary_weight > 0`)
 
-**Note:** Boundary loss is computationally expensive. Use it when boundary precision really matters, not as a default.
+**Note:** The loss returns `None` when there is nothing to compute, so check for that when calling it directly. It runs on the same device as the logits; on a recent GPU it adds a few milliseconds per step.
 
 ---
 
