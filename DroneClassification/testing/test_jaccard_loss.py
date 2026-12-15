@@ -310,40 +310,38 @@ def _boundary_test_data(num_classes):
 
 
 @pytest.mark.parametrize("num_classes", [1, 4])
-def test_jaccard_loss_boundary_loss_is_off_by_default(num_classes):
+def test_jaccard_loss_no_boundary_loss_at_zero_weight(num_classes):
     """
-    boundary_weight alone must not change the loss: the boundary
-    component only runs when use_boundary_loss=True.
+    With boundary_weight=0 (the default) the boundary loss is not
+    created and not computed.
     """
     logits, labels = _boundary_test_data(num_classes)
 
-    plain = JaccardLoss(num_classes=num_classes)(logits, labels)
-    with pytest.warns(UserWarning, match="use_boundary_loss"):
-        weight_only = JaccardLoss(num_classes=num_classes, boundary_weight=0.3)
-    flag_only = JaccardLoss(num_classes=num_classes, use_boundary_loss=True)
+    default = JaccardLoss(num_classes=num_classes)
+    zero = JaccardLoss(num_classes=num_classes, boundary_weight=0.0)
 
-    assert not hasattr(weight_only, "boundary_loss")
-    assert torch.equal(weight_only(logits, labels), plain)
-    assert torch.equal(flag_only(logits, labels), plain)
+    assert not hasattr(default, "boundary_loss")
+    assert not hasattr(zero, "boundary_loss")
+    assert torch.equal(default(logits, labels), zero(logits, labels))
 
 
 @pytest.mark.parametrize("num_classes", [1, 4])
-def test_jaccard_loss_boundary_loss_opt_in(num_classes):
+def test_jaccard_loss_boundary_weight_adds_boundary_loss(num_classes):
     """
-    With use_boundary_loss=True and a positive boundary_weight the boundary
-    component changes the loss and gradients still flow.
+    A positive boundary_weight blends the boundary loss into the
+    Jaccard term, and gradients still flow.
     """
     logits, labels = _boundary_test_data(num_classes)
+    w = 0.3
 
-    plain = JaccardLoss(num_classes=num_classes)(logits, labels)
-    loss_fn = JaccardLoss(num_classes=num_classes, boundary_weight=0.3, use_boundary_loss=True)
+    plain = JaccardLoss(num_classes=num_classes, alpha=0.0)(logits, labels)
+    loss_fn = JaccardLoss(num_classes=num_classes, alpha=0.0, boundary_weight=w)
 
     boundary = loss_fn.boundary_loss(logits, labels)
     assert boundary is not None and torch.isfinite(boundary) and boundary > 0
 
     loss = loss_fn(logits, labels)
-    assert torch.isfinite(loss)
-    assert not torch.allclose(loss, plain)
+    assert torch.allclose(loss, (1 - w) * plain + w * boundary, atol=1e-6)
 
     loss.backward()
     assert logits.grad is not None

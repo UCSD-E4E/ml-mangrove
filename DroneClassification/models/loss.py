@@ -1,4 +1,3 @@
-import warnings
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -12,8 +11,7 @@ class JaccardLoss(nn.Module):
     Combined with Cross-Entropy/BCE loss for better gradient flow
     """
     def __init__(self, num_classes=1, ignore_index=255, smooth=1e-6, 
-                 weight: Optional[torch.Tensor] = None, alpha=0.5, boundary_weight=0.0,
-                 use_boundary_loss: bool = False):
+                 weight: Optional[torch.Tensor] = None, alpha=0.5, boundary_weight=0.0):
         """
         Args:
             num_classes: Number of segmentation classes
@@ -21,10 +19,7 @@ class JaccardLoss(nn.Module):
             smooth: Smoothing factor to avoid division by zero
             weight: Optional class weights for handling imbalance
             alpha: Weight between CE and Jaccard loss (0.5 = equal weight. Higher alpha = more CE focus)
-            boundary_weight: Weight for the Active Boundary Loss component. Only used when
-                use_boundary_loss is True.
-            use_boundary_loss: Add the Active Boundary Loss component (default: False). It is opt-in
-                because it changes the loss value and its effect on accuracy has not been evaluated.
+            boundary_weight: Weight for Active Boundary Loss component (0.0 = no boundary loss)
         """
         super(JaccardLoss, self).__init__()
         self.num_classes = num_classes
@@ -53,13 +48,8 @@ class JaccardLoss(nn.Module):
             self.iou_weight = torch.sqrt(weight).to(weight.device) if isinstance(weight, torch.Tensor) else None
 
         self.boundary_weight = boundary_weight
-        self.use_boundary_loss = bool(use_boundary_loss) and boundary_weight > 0.0
-        if self.use_boundary_loss:
+        if boundary_weight > 0.0:
             self.boundary_loss = ActiveBoundaryLoss(num_classes=num_classes, ignore_index=ignore_index)
-        elif boundary_weight > 0.0:
-            warnings.warn(
-                f"JaccardLoss: boundary_weight={boundary_weight} has no effect unless use_boundary_loss=True"
-            )
     
     def forward(self, logits, labels):
         """
@@ -131,7 +121,7 @@ class JaccardLoss(nn.Module):
 
         jaccard_loss = 1 - iou
         
-        if self.use_boundary_loss:
+        if self.boundary_weight > 0.0:
             boundary_loss_value = self.boundary_loss(logits, labels)
             if boundary_loss_value is not None and boundary_loss_value > 0:
                 jaccard_loss = (1-self.boundary_weight) * jaccard_loss + self.boundary_weight * boundary_loss_value

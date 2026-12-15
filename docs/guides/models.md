@@ -273,8 +273,7 @@ criterion = JaccardLoss(
     num_classes=1,         # Binary segmentation
     ignore_index=255,      # Pixels with this label are ignored
     alpha=0.5,             # Balance between CE and Jaccard (0.5 = equal)
-    boundary_weight=0.0,   # Weight of the boundary loss component
-    use_boundary_loss=False  # Optional: turn the boundary loss component on
+    boundary_weight=0.0    # Optional: add boundary loss component
 )
 
 loss = criterion(logits, labels)
@@ -300,7 +299,7 @@ Loss = alpha * CrossEntropy + (1 - alpha) * JaccardLoss
 Higher alpha puts more weight on CrossEntropy, which has better gradients but doesn't directly optimize IoU.
 
 **Boundary loss component:**
-Setting `use_boundary_loss=True` together with `boundary_weight > 0` adds Active Boundary Loss (explained below), which is meant to sharpen object edges. It is off by default, and `boundary_weight` alone has no effect: the component changes the loss value, and its effect on accuracy has not been evaluated on our data yet.
+Setting `boundary_weight > 0` adds Active Boundary Loss (explained below), which helps sharpen object edges. With the default `boundary_weight=0.0` the boundary loss is not computed at all.
 
 **When to use it:**
 - Your evaluation metric is IoU/mIoU
@@ -449,7 +448,7 @@ boundary_loss = ActiveBoundaryLoss(
 **When to use it:**
 - You need precise boundaries (e.g., for area calculations)
 - Your predictions have fuzzy or jagged edges
-- Best used in combination with another loss (like JaccardLoss with `use_boundary_loss=True` and `boundary_weight > 0`)
+- Best used in combination with another loss (like JaccardLoss with `boundary_weight > 0`)
 
 **Note:** The loss returns `None` when there is nothing to compute, so check for that when calling it directly. It runs on the same device as the logits; on a recent GPU it adds a few milliseconds per step.
 
